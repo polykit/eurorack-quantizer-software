@@ -57,6 +57,15 @@ const unsigned long GATE_PULSE_MS = 10;  // Gate pulse duration when note change
 const int MIN_SEMITONE = 0;              // Clamp range if desired
 const int MAX_SEMITONE = 12 * 10;        // 10 octaves range for safety
 
+// Trigger / continuous mode
+// Trigger high for longer than this (e.g. jack unpatched, normalled high)
+// switches to continuous quantizing. Gates longer than this will also track.
+const unsigned long CONTINUOUS_MODE_AFTER_MS = 1000;
+// Optional wait between the trigger edge and sampling the CV, for sources whose
+// CV changes at the same time as their trigger (e.g. sequencers). 0 = sample
+// immediately.
+const unsigned int TRIGGER_SAMPLE_DELAY_US = 0;
+
 // Analog filtering / hysteresis
 const int ANALOG_SAMPLES = 5;  // Simple box filter for CV input
 
@@ -97,21 +106,22 @@ const int NUM_SCALES = sizeof(SCALES) / sizeof(SCALES[0]);
 // =====================
 // State
 // =====================
-volatile bool triggerRise = false;      // set via polling edge detect in loop
-int lastQuantizedSemitone = INT32_MIN;  // sentinel
+int lastQuantizedSemitone = INT16_MIN;  // sentinel
 unsigned long gateHighUntilMs = 0;
 unsigned long ledHighUntilMs = 0;
 float lastSampledVin = 0.0f;
 int lastTranspose = 0;
 int lastScaleIdx = 0;
-bool updateDac = false;
 bool lastTrigger = false;
-bool gatePulseRequested = false;
+unsigned long triggerHighSinceMs = 0;
 
 // =====================
 // Helpers
 // =====================
 static inline float readAveragedVoltage(int pin, int samples) {
+  // Discard the first conversion after switching the ADC multiplexer: the
+  // sample & hold cap still carries charge from the previous channel (pots).
+  analogRead(pin);
   long acc = 0;
   for (int i = 0; i < samples; ++i) {
     acc += analogRead(pin);
@@ -261,72 +271,89 @@ void setup() {
   SPI.beginTransaction(SPISettings(20000000, MSBFIRST, SPI_MODE0));
 
   analogReference(DEFAULT);  // 5V on Nano
+
+  // Start in continuous mode if the trigger jack is unpatched (normalled high)
+  lastTrigger = digitalRead(TRIGGER_IN_PIN);
+  triggerHighSinceMs = millis() - CONTINUOUS_MODE_AFTER_MS;
+}
+
+// Compute the output for the given input voltage and controls and write it to
+// the DAC. When onlyOnChange is true, the DAC is only written if the quantized
+// note changed (continuous mode). Returns true if the quantized note changed.
+static bool computeAndWriteOutput(float vin, int transpose, int scaleIdx,
+                                  bool onlyOnChange) {
+  bool passthrough = (scaleIdx == (NUM_SCALES - 1));  // last scale = bypass
+
+  if (passthrough) {
+    // Apply transpose in semitones, no scale quantization
+    float vOut = OUTPUT_OFFSET_V +
+                 (vin + (transpose / 12.0f)) * OUTPUT_VOLTS_PER_OCT;
+    dacWriteMCP4821(voltageToDacCode(vOut));
+    lastQuantizedSemitone = INT16_MIN;  // force write after leaving bypass
+    return false;
+  }
+
+  // Apply transpose and quantize to selected scale
+  long targetSemis = (long)roundf(vin * 12.0f) + (long)transpose;  // 12 semis/V
+  if (targetSemis < MIN_SEMITONE) targetSemis = MIN_SEMITONE;
+  if (targetSemis > MAX_SEMITONE) targetSemis = MAX_SEMITONE;
+
+  int quantizedSemis = quantizeSemitoneToScale((int)targetSemis, SCALES[scaleIdx]);
+  bool changed = (quantizedSemis != lastQuantizedSemitone);
+  if (changed || !onlyOnChange) {
+    float vOut = OUTPUT_OFFSET_V + (quantizedSemis / 12.0f) * OUTPUT_VOLTS_PER_OCT;
+    dacWriteMCP4821(voltageToDacCode(vOut));
+    lastQuantizedSemitone = quantizedSemis;
+  }
+  return changed;
 }
 
 void loop() {
   serviceGatePulse();
   serviceLedPulse();
 
-  float vin = readAveragedVoltage(CV_IN_PIN, ANALOG_SAMPLES);
-  if (vin != lastSampledVin) {
-    lastSampledVin = vin;
-    updateDac = true;
-  }
-
-  // Read controls
-  int transpose = readTransposeSemitones();
-  int scaleIdx = readScaleIndex();
-  if (transpose != lastTranspose || scaleIdx != lastScaleIdx) {
-    lastTranspose = transpose;
-    lastScaleIdx = scaleIdx;
-    updateDac = true;
-  }
-
+  // Poll the trigger first so a rising edge is sampled with the CV present
+  // at that moment, not with a reading taken before the edge arrived.
   bool trigger = digitalRead(TRIGGER_IN_PIN);
-  if (trigger == HIGH && trigger != lastTrigger) {
-    gatePulseRequested = true;
-  }
+  unsigned long now = millis();
+  bool rising = (trigger == HIGH && lastTrigger == LOW);
+  if (rising) triggerHighSinceMs = now;
   lastTrigger = trigger;
 
-  if (updateDac && trigger == HIGH) {
-    float estSemisF = (lastSampledVin) * 12.0f;  // 12 semis per volt
-    int estSemis = (int)roundf(estSemisF);
+  // Sample & hold: on a rising edge sample the CV once, write the DAC once and
+  // hold that value. The output does not follow the input while the trigger
+  // stays high (the old code tracked the input for the whole pulse, so noise
+  // showed up at the output until the trigger fell).
+  //
+  // Continuous mode: with nothing patched the trigger jack is normalled high.
+  // If the trigger has been high for longer than CONTINUOUS_MODE_AFTER_MS,
+  // the input is quantized continuously.
+  bool continuous =
+      (trigger == HIGH && !rising && (now - triggerHighSinceMs) >= CONTINUOUS_MODE_AFTER_MS);
 
-    const Scale& scale = SCALES[scaleIdx];
-    bool passthrough = (scaleIdx == (NUM_SCALES - 1));  // last scale = bypass
-
-    if (passthrough) {
-      // Apply transpose in semitones, no scale quantization
-      float vOut = OUTPUT_OFFSET_V + (lastSampledVin + (transpose / 12.0f)) *
-                                         OUTPUT_VOLTS_PER_OCT;
-      uint16_t code = voltageToDacCode(vOut);
-      dacWriteMCP4821(code);
-    } else {
-      // Apply transpose and quantize to selected scale
-      long targetSemis = (long)estSemis + (long)transpose;
-      if (targetSemis < MIN_SEMITONE) targetSemis = MIN_SEMITONE;
-      if (targetSemis > MAX_SEMITONE) targetSemis = MAX_SEMITONE;
-
-      int quantizedSemis = quantizeSemitoneToScale((int)targetSemis, scale);
-      if (quantizedSemis != lastQuantizedSemitone) {
-        // Compute output voltage from semitones
-        float vOut =
-            OUTPUT_OFFSET_V + (quantizedSemis / 12.0f) * OUTPUT_VOLTS_PER_OCT;
-        uint16_t code = voltageToDacCode(vOut);
-        dacWriteMCP4821(code);
-
-        lastQuantizedSemitone = quantizedSemis;
-        gatePulseRequested = true;
+  if (rising) {
+    if (TRIGGER_SAMPLE_DELAY_US > 0) delayMicroseconds(TRIGGER_SAMPLE_DELAY_US);
+    int transpose = readTransposeSemitones();
+    int scaleIdx = readScaleIndex();
+    float vin = readAveragedVoltage(CV_IN_PIN, ANALOG_SAMPLES);
+    computeAndWriteOutput(vin, transpose, scaleIdx, false);
+    lastSampledVin = vin;
+    lastTranspose = transpose;
+    lastScaleIdx = scaleIdx;
+    setGatePulse();  // gate + LED on every trigger
+  } else if (continuous) {
+    int transpose = readTransposeSemitones();
+    int scaleIdx = readScaleIndex();
+    float vin = readAveragedVoltage(CV_IN_PIN, ANALOG_SAMPLES);
+    if (vin != lastSampledVin || transpose != lastTranspose || scaleIdx != lastScaleIdx) {
+      lastSampledVin = vin;
+      lastTranspose = transpose;
+      lastScaleIdx = scaleIdx;
+      if (computeAndWriteOutput(vin, transpose, scaleIdx, true)) {
+        setGatePulse();  // gate on note change in continuous mode
       }
     }
-
-    updateDac = false;
   }
-
-  if (gatePulseRequested) {
-    setGatePulse();
-    gatePulseRequested = false;
-  }
-
-  delay(1);
+  // Otherwise: holding the last sampled value. Nothing is read or written, so
+  // the loop stays tight and the next edge is caught within microseconds.
 }
